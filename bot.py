@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 from typing import Dict, List
 
 from aiogram import Bot, Dispatcher, F
@@ -8,47 +9,81 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from dotenv import load_dotenv
-from groq import AsyncGroq, APIConnectionError, AuthenticationError, RateLimitError
+from groq import (
+    AsyncGroq,
+    APIConnectionError,
+    APIStatusError,
+    AuthenticationError,
+    RateLimitError,
+)
 
 load_dotenv()
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
 
-if not TELEGRAM_BOT_TOKEN or not GROQ_API_KEY:
-    raise RuntimeError(
-        "Не найдены TELEGRAM_BOT_TOKEN или GROQ_API_KEY. "
-        "Заполни файл .env по примеру .env.example."
-    )
+# В .env перечисли новые ключи через запятую:
+# GROQ_API_KEYS=ключ1,ключ2,ключ3
+GROQ_API_KEYS = [
+    key.strip()
+    for key in os.getenv("GROQ_API_KEYS", "").split(",")
+    if key.strip()
+]
+
+if not TELEGRAM_BOT_TOKEN:
+    raise RuntimeError("Не найден TELEGRAM_BOT_TOKEN в файле .env.")
+
+if not GROQ_API_KEYS:
+    raise RuntimeError("Не найдены GROQ_API_KEYS в файле .env.")
 
 bot = Bot(token=TELEGRAM_BOT_TOKEN)
 dp = Dispatcher()
-groq = AsyncGroq(api_key=GROQ_API_KEY)
 
-# История хранится отдельно для каждого пользователя и действует
-# до перезапуска программы или очистки диалога.
+# По одному клиенту на каждый ключ.
+groq_clients = [AsyncGroq(api_key=key) for key in GROQ_API_KEYS]
+current_key_index = 0
+
+# История хранится отдельно для каждого пользователя и сбрасывается
+# после перезапуска программы.
 user_histories: Dict[int, List[dict]] = {}
-MAX_HISTORY_MESSAGES = 12  # последние 6 пар вопрос/ответ
+
+MAX_HISTORY_MESSAGES = 4       # 2 вопроса + 2 ответа
 MAX_TELEGRAM_LENGTH = 4000
-SYSTEM_PROMPT = """Ты — полезный ИИ-помощник для обычного общения и учёбы.
+MAX_COMPLETION_TOKENS = 700
 
-Стиль ответов:
-- Отвечай на языке пользователя, по умолчанию — на русском.
-- Пиши естественно, простыми словами, как в обычном разговоре.
-- Обычно отвечай кратко: 2–5 предложений, без длинных вступлений.
-- Сразу отвечай на вопрос, не повторяй его другими словами.
-- Не используй таблицы и заголовки, если пользователь этого не просит.
-- Списки используй только тогда, когда они действительно упрощают ответ.
-- Сложные термины объясняй простым языком.
-- Для школьных вопросов давай понятные ответы без излишне научного стиля.
+SYSTEM_PROMPT = """Ты — ИИ-помощник для обычного общения и учёбы.
+Отвечай на языке пользователя, обычно на русском.
+Пиши простым языком, кратко и по существу.
+Обычно достаточно 1–3 предложений.
+Не добавляй предысторию, лишние подробности и ненужные списки.
+Если пользователь просит подробное объяснение, раскрой тему настолько,
+насколько это необходимо для ответа.
+Используй обычный текст, не используй Markdown: жирный шрифт,
+курсив, заголовки, таблицы, декоративные символы и блоки кода.
+Формулы записывай обычным текстом.
 
-Точность:
-- Не придумывай факты, цифры и источники.
-- Если не уверен, честно обозначь это.
-- Если вопрос требует подробного ответа, отвечай подробнее.
-- Если запрос непонятен, задай один короткий уточняющий вопрос.
+- Не используй цитаты и обозначения источников.
+- Не добавляй ссылки в квадратных скобках.
+- Не выводи технические ссылки вида 【2†L123-L456】.
+- Пересказывай найденную информацию своими словами.
+- Выводи только готовый ответ без списка источников.
+
+Если вопрос требует актуальных сведений, используй browser_search.
+Не используй поиск для обычных объяснений, переводов и беседы.
+При поиске бери только сведения, нужные для ответа.
+Не выдумывай факты, ссылки и источники.
+Если не уверен, прямо скажи об этом.
 """
+
+def clean_answer(text: str) -> str:
+    """Удаляет основные элементы Markdown из ответа модели."""
+    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"\1", text)
+    text = re.sub(r"`{1,3}(.*?)`{1,3}", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"^#{1,6}\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"^\s*[-*]\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"\[(.*?)\]\((.*?)\)", r"\1 — \2", text)
+    return text.strip()
 
 
 def main_keyboard():
@@ -60,65 +95,125 @@ def main_keyboard():
 
 
 async def send_long_message(message: Message, text: str) -> None:
-    """Отправляет длинный ответ частями, не превышая лимит Telegram."""
-    text = text or "Не удалось получить ответ. Попробуй задать вопрос ещё раз."
+    text = text or "Не удалось получить ответ. Попробуй ещё раз."
     for start in range(0, len(text), MAX_TELEGRAM_LENGTH):
-        await message.answer(text[start : start + MAX_TELEGRAM_LENGTH])
+        await message.answer(text[start:start + MAX_TELEGRAM_LENGTH])
+
+
+async def ask_groq(messages: List[dict]):
+    """
+    Пробует настроенные ключи по очереди.
+    Переключение ключей не снимает общий лимит проекта/организации.
+    """
+    global current_key_index
+
+    last_error = None
+    key_count = len(groq_clients)
+
+    for attempt in range(key_count):
+        index = (current_key_index + attempt) % key_count
+        client = groq_clients[index]
+
+        try:
+            response = await client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=messages,
+                temperature=0.5,
+                max_completion_tokens=MAX_COMPLETION_TOKENS,
+                tools=[{"type": "browser_search"}],
+                tool_choice="auto",
+            )
+            current_key_index = index
+            return response
+
+        except AuthenticationError as error:
+            # Этот ключ недействителен — пробуем следующий.
+            last_error = error
+            logging.warning("Ключ Groq #%s отклонён: ошибка авторизации.", index + 1)
+            continue
+
+        except RateLimitError as error:
+            # Пробуем следующий ключ. Если лимит общий, следующий тоже
+            # может получить 429 — тогда возвращаем понятную ошибку.
+            last_error = error
+            logging.warning("Лимит для ключа Groq #%s.", index + 1)
+            continue
+
+        except APIConnectionError:
+            # При сетевой ошибке смена ключа обычно не помогает.
+            raise
+
+        except APIStatusError:
+            # Другие ошибки API не маскируем переключением ключей.
+            raise
+
+    if isinstance(last_error, RateLimitError):
+        raise last_error
+    if isinstance(last_error, AuthenticationError):
+        raise last_error
+    if last_error:
+        raise last_error
+    raise RuntimeError("Не удалось выполнить запрос к Groq.")
 
 
 @dp.message(CommandStart())
-async def start_handler(message: Message) -> None:
+async def start_handler(message: Message):
     user_histories.pop(message.from_user.id, None)
     await message.answer(
-        "Привет! Я ИИ-помощник на базе Groq.\n\n"
-        "Напиши вопрос обычным сообщением — я постараюсь помочь.\n\n"
-        "Команды:\n"
-        "/help — что умеет бот\n"
-        "/clear — очистить историю диалога",
+        "Привет! Я ИИ-помощник на базе Groq.\n"
+        "Отвечаю на вопросы, помогаю с учёбой и ищу актуальную информацию.\n\n"
+        "/help — помощь\n"
+        "/clear — очистить историю",
         reply_markup=main_keyboard(),
     )
 
 
 @dp.message(Command("help"))
-async def help_handler(message: Message) -> None:
+async def help_handler(message: Message):
     await message.answer(
-        "Я могу отвечать на вопросы, объяснять темы, помогать с идеями, "
-        "пересказывать тексты и помогать с учёбой.\n\n"
-        "Я помню последние сообщения в текущем диалоге, пока программа запущена. "
-        "Ответы ИИ могут содержать ошибки — проверяй важную информацию.\n\n"
-        "Чтобы начать разговор заново, используй /clear.",
+        "Отправь мне вопрос обычным сообщением.\n"
+        "Я отвечаю кратко, помогаю с учёбой и при необходимости ищу "
+        "актуальную информацию.\n\n"
+        "В контексте хранится только несколько последних сообщений. "
+        "Ответы ИИ могут содержать ошибки.\n"
+        "/clear — очистить историю.",
         reply_markup=main_keyboard(),
     )
 
 
 @dp.message(Command("clear"))
-async def clear_handler(message: Message) -> None:
+async def clear_handler(message: Message):
     user_histories.pop(message.from_user.id, None)
-    await message.answer("История диалога очищена. Можем начать сначала.", reply_markup=main_keyboard())
+    await message.answer("История очищена.", reply_markup=main_keyboard())
 
 
 @dp.callback_query(F.data == "clear_history")
-async def clear_callback(callback: CallbackQuery) -> None:
+async def clear_callback(callback: CallbackQuery):
     user_histories.pop(callback.from_user.id, None)
     await callback.answer("История очищена")
     if callback.message:
-        await callback.message.answer("Диалог очищен. Задай новый вопрос.", reply_markup=main_keyboard())
+        await callback.message.answer(
+            "Диалог очищен.", reply_markup=main_keyboard()
+        )
 
 
 @dp.callback_query(F.data == "show_help")
-async def help_callback(callback: CallbackQuery) -> None:
+async def help_callback(callback: CallbackQuery):
     await callback.answer()
     if callback.message:
         await callback.message.answer(
-            "Отправь мне вопрос сообщением. Для очистки переписки нажми «Очистить диалог» "
-            "или отправь команду /clear."
+            "Отправь вопрос сообщением. Для очистки истории используй /clear."
         )
 
 
 @dp.message(F.text)
-async def chat_handler(message: Message) -> None:
+async def chat_handler(message: Message):
+    if not message.from_user:
+        return
+
     user_id = message.from_user.id
     user_text = (message.text or "").strip()
+
     if not user_text:
         await message.answer("Напиши текстовый вопрос.")
         return
@@ -131,16 +226,15 @@ async def chat_handler(message: Message) -> None:
     ]
 
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
-    try:
-        completion = await groq.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=request_messages,
-            temperature=0.6,
-            max_completion_tokens=700,
-        )
-        answer = completion.choices[0].message.content or "Не удалось сформировать ответ."
 
-        # Сохраняем вопрос и ответ, но ограничиваем размер истории.
+    try:
+        completion = await ask_groq(request_messages)
+        answer = completion.choices[0].message.content or ""
+        answer = clean_answer(answer)
+
+        if not answer:
+            answer = "Не удалось сформировать ответ. Попробуй ещё раз."
+
         history.extend([
             {"role": "user", "content": user_text},
             {"role": "assistant", "content": answer},
@@ -151,20 +245,34 @@ async def chat_handler(message: Message) -> None:
 
     except RateLimitError:
         await message.answer(
-            "Сейчас достигнут лимит запросов Groq. Подожди немного и попробуй снова."
+            "Groq временно ограничил запросы. Подожди сброса лимита "
+            "и попробуй снова. Переключение ключей не помогло."
         )
+
     except AuthenticationError:
-        logging.exception("Ошибка авторизации Groq")
-        await message.answer("Не удалось подключиться к ИИ: проверь API-ключ Groq в настройках.")
+        logging.exception("Все настроенные ключи Groq отклонены.")
+        await message.answer(
+            "Не удалось авторизоваться в Groq. Проверь новые API-ключи в .env."
+        )
+
     except APIConnectionError:
-        logging.exception("Ошибка соединения с Groq")
-        await message.answer("Не удалось связаться с сервисом ИИ. Проверь интернет и попробуй позже.")
+        logging.exception("Ошибка соединения с Groq.")
+        await message.answer(
+            "Не удалось связаться с Groq. Проверь интернет и попробуй позже."
+        )
+
+    except APIStatusError as error:
+        logging.exception("Ошибка Groq API: %s", error.status_code)
+        await message.answer(
+            f"Groq вернул ошибку {error.status_code}. Попробуй позже."
+        )
+
     except Exception:
-        logging.exception("Неожиданная ошибка при обработке сообщения")
-        await message.answer("Произошла ошибка. Попробуй ещё раз позже.")
+        logging.exception("Неожиданная ошибка при обработке сообщения.")
+        await message.answer("Произошла ошибка. Попробуй позже.")
 
 
-async def main() -> None:
+async def main():
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(message)s",
@@ -172,7 +280,8 @@ async def main() -> None:
     try:
         await dp.start_polling(bot)
     finally:
-        await groq.close()
+        for client in groq_clients:
+            await client.close()
         await bot.session.close()
 
 
